@@ -1,0 +1,17 @@
+# Сборка и артефакты
+dist/
+plugin/bin/
+plugin/build/
+plugin/*.o
+plugin/*.d
+
+# Локальные файлы IDE и ОС
+.vs/
+.vscode/
+*.user
+Thumbs.db
+desktop.ini
+
+# Временные файлы установщика и скриптов
+*.log
+*.tmp
