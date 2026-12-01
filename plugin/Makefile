@@ -45,7 +45,7 @@ include $(DPF_ROOT)/Makefile.plugins.mk
 CXXFLAGS += -DDISTRHO_PLUGIN_TARGET_VST3 -std=gnu++17
 
 # Win32-диалоги выбора файла и папки живут в comdlg32/shell32, COM — в ole32.
-EXTRA_LIBS += -lcomdlg32 -lshell32 -lole32
+EXTRA_LIBS += -lcomdlg32 -lshell32 -lole32 -lws2_32
 
 TARGETS += vst3
 

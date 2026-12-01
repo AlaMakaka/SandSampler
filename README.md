@@ -101,6 +101,37 @@ powershell -ExecutionPolicy Bypass -File installer\build.ps1 `
 python tools\make_assets.py --logo installer\assets\logo.png --out installer\assets
 ```
 
+### Управление плагином по HTTP (мост)
+
+Хост AI Music Studio не отдаёт VST3-параметры нашего плагина (в его списке только
+MIDI-CC), поэтому в SandSampler встроен собственный локальный HTTP-мост. Он поднимается
+вместе с окном плагина, слушает только `127.0.0.1` и работает без внешних зависимостей.
+
+Порт по умолчанию `47653`; если он занят, берётся следующий, а фактический номер
+пишется в `%APPDATA%\SandSampler\bridge_port.txt`.
+
+| Команда | Что делает |
+|---|---|
+| `GET /ping` | проверка связи, версия порта |
+| `GET /state` | все 33 параметра (имя, значение, диапазон) и путь к сэмплу |
+| `GET /param?name=pitch&value=2` | установить параметр в физических единицах |
+| `GET /sample?path=D:/pesochnica/ams/samples/808-12.wav` | загрузить сэмпл |
+| `GET /library?dir=<путь>&limit=50` | список аудиофайлов каталога |
+
+```bash
+curl "http://127.0.0.1:47653/sample?path=D:/pesochnica/ams/samples/808-12.wav"
+curl "http://127.0.0.1:47653/param?name=release&value=1.2"
+curl "http://127.0.0.1:47653/param?name=loopOn&value=1"
+```
+
+Имена параметров: `volume, pan, pitch, fine, root, start, end, loopStart, loopEnd,
+loopOn, pingPong, oneShot, maxLen, declick, delay, attack, hold, decay, sustain,
+release, cutoff, reso, filterType, poly, velSens, glide, previewVol, normalize,
+removeDC, reverse, polarity, swapStereo, fadeStereo` (можно и по индексу `i=2`).
+
+Ограничения: мост живёт в интерфейсе — окно плагина должно быть открыто; команды
+исполняются в UI-потоке (без гонок с отрисовкой), ответ отдаётся с таймаутом 5 с.
+
 ### Структура репозитория
 
 ```
@@ -201,6 +232,37 @@ offering a retry when a running DAW holds the file.
 
 Installer graphics (`installer/assets`) are generated from the logo with
 `tools\make_assets.py`.
+
+### HTTP control bridge
+
+The AI Music Studio host does not expose our VST3 parameters (it lists only MIDI CC),
+so SandSampler ships its own local HTTP bridge. It starts together with the plugin window,
+listens on `127.0.0.1` only, and needs no external dependencies.
+
+Default port is `47653` (the next free one is used if busy); the actual port is written to
+`%APPDATA%\SandSampler\bridge_port.txt`.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /ping` | liveness check |
+| `GET /state` | all 33 parameters (name, value, range) plus the current sample path |
+| `GET /param?name=pitch&value=2` | set a parameter in its physical units |
+| `GET /sample?path=D:/pesochnica/ams/samples/808-12.wav` | load a sample |
+| `GET /library?dir=<path>&limit=50` | list audio files in a folder |
+
+```bash
+curl "http://127.0.0.1:47653/state"
+curl "http://127.0.0.1:47653/sample?path=D:/pesochnica/ams/samples/808-12.wav"
+curl "http://127.0.0.1:47653/param?name=release&value=1.2"
+```
+
+Parameter names: `volume, pan, pitch, fine, root, start, end, loopStart, loopEnd,
+loopOn, pingPong, oneShot, maxLen, declick, delay, attack, hold, decay, sustain,
+release, cutoff, reso, filterType, poly, velSens, glide, previewVol, normalize,
+removeDC, reverse, polarity, swapStereo, fadeStereo` (indices via `i=2` also work).
+
+Limits: the bridge lives inside the UI, so the plugin window must be open; commands run in
+the UI thread (no races with drawing) and answers time out after 5 s.
 
 ### License
 

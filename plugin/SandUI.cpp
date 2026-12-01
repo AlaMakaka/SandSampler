@@ -1,4 +1,4 @@
-﻿/* SandSampler — интерфейс плагина.
+/* SandSampler — интерфейс плагина.
  *
  * Рисуется NanoVG: это даёт градиенты, произвольные дуги и полный контроль над видом.
  * Оформление: почти чёрный синий фон, панели с мягким градиентом, салатовые акценты.
@@ -16,6 +16,12 @@
 #include "SandAudio.hpp"
 #include "SandLogo.hpp"
 #include "SandIcon.hpp"
+#include "SandBridge.hpp"
+
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <vector>
 
 #include <algorithm>
 #include <chrono>
@@ -246,6 +252,13 @@ protected:
     // ------------------------------------------------------------ отрисовка
     void onNanoDisplay() override
     {
+        // Мост управления обслуживается здесь: команды извне исполняются
+        // в том же потоке, что и мышь, поэтому параметры и загрузка сэмпла
+        // не гоняются с отрисовкой.
+        if (!fBridge.running())
+            startBridge();
+        bridgeProcessJobs();
+
         const float w = (float)getWidth();
         const float h = (float)getHeight();
 
@@ -2135,6 +2148,332 @@ private:
     bool fSearchActive = false;
     std::string fSearch;
 
+    // ------------------------------------------------------------ мост управления
+    //
+    // Зачем: хост не отдаёт параметры плагина как VST3-параметры (в его списке
+    // только MIDI-CC), поэтому снаружи ручки и сэмпл иначе недоступны. Мост
+    // даёт локальный HTTP-интерфейс: /state, /param, /sample, /library.
+    //
+    // Команды выполняются в UI-потоке (см. onNanoDisplay), ответ отдаётся
+    // потоку сервера через condition_variable с таймаутом.
+
+    struct BridgeJob {
+        std::string path;
+        sand::BridgeQuery query;
+        std::string result;
+        bool done = false;
+    };
+
+    void startBridge()
+    {
+        fBridge.start(47653, [this](const std::string& p, const sand::BridgeQuery& q) {
+            return bridgeDispatch(p, q);
+        });
+
+        if (!fBridge.running())
+            return;
+
+        // Фактический порт кладём в файл: внешний скрипт читает его и не гадает,
+        // какой из портов диапазона удалось занять.
+        const std::string file = bridgePortPath();
+
+        if (!file.empty()) {
+            std::ofstream out(file, std::ios::trunc);
+
+            if (out)
+                out << fBridge.port() << "\n";
+        }
+    }
+
+    static std::string bridgePortPath()
+    {
+        const char* appData = std::getenv("APPDATA");
+
+        if (appData == nullptr || appData[0] == '\0')
+            return std::string();
+
+        std::string dir(appData);
+        dir += "\\SandSampler";
+
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+
+        return dir + "\\bridge_port.txt";
+    }
+
+    // Вызывается потоком сервера: ставит задачу в очередь и ждёт результат.
+    std::string bridgeDispatch(const std::string& path, const sand::BridgeQuery& query)
+    {
+        auto job = std::make_shared<BridgeJob>();
+        job->path = path;
+        job->query = query;
+
+        {
+            std::lock_guard<std::mutex> lock(fBridgeMutex);
+            fBridgeJobs.push_back(job);
+        }
+
+        repaint();   // разбудить UI-цикл, чтобы он забрал задачу
+
+        std::unique_lock<std::mutex> lock(fBridgeMutex);
+        const bool ready = fBridgeCv.wait_for(lock, std::chrono::seconds(5), [&job] { return job->done; });
+
+        if (!ready)
+            return "{\"ok\":false,\"error\":\"timeout waiting for UI thread\"}";
+
+        return job->result;
+    }
+
+    // Вызывается в UI-потоке: забирает накопленные задачи и исполняет.
+    void bridgeProcessJobs()
+    {
+        std::deque<std::shared_ptr<BridgeJob>> jobs;
+
+        {
+            std::lock_guard<std::mutex> lock(fBridgeMutex);
+
+            if (fBridgeJobs.empty())
+                return;
+
+            jobs.swap(fBridgeJobs);
+        }
+
+        for (auto& job : jobs) {
+            std::string result;
+
+            try {
+                result = bridgeExecute(job->path, job->query);
+            } catch (const std::exception& e) {
+                result = std::string("{\"ok\":false,\"error\":\"") + sand::bridgeJsonEscape(e.what()) + "\"}";
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(fBridgeMutex);
+                job->result = result;
+                job->done = true;
+            }
+
+            fBridgeCv.notify_all();
+        }
+    }
+
+    // Имена параметров для внешнего API: короткие, латиницей, без пробелов.
+    static const char* bridgeParamName(uint32_t index)
+    {
+        static const char* names[kParamCount] = {
+            "volume", "pan", "pitch", "fine", "root", "start", "end",
+            "loopStart", "loopEnd", "loopOn", "pingPong", "oneShot",
+            "maxLen", "declick", "delay", "attack", "hold", "decay",
+            "sustain", "release", "cutoff", "reso", "filterType", "poly",
+            "velSens", "glide", "previewVol", "normalize", "removeDC",
+            "reverse", "polarity", "swapStereo", "fadeStereo"
+        };
+
+        return index < kParamCount ? names[index] : "";
+    }
+
+    static int bridgeFindParam(const std::string& key)
+    {
+        // Число — это индекс параметра, строка — имя (регистр не важен).
+        if (!key.empty()) {
+            bool numeric = true;
+
+            for (const char c : key) {
+                if (!std::isdigit((unsigned char)c)) { numeric = false; break; }
+            }
+
+            if (numeric) {
+                const int index = std::atoi(key.c_str());
+                return index >= 0 && index < (int)kParamCount ? index : -1;
+            }
+        }
+
+        std::string lower = key;
+
+        for (char& c : lower)
+            c = (char)std::tolower((unsigned char)c);
+
+        for (uint32_t i = 0; i < kParamCount; ++i) {
+            std::string name = bridgeParamName(i);
+
+            for (char& c : name)
+                c = (char)std::tolower((unsigned char)c);
+
+            if (name == lower)
+                return (int)i;
+        }
+
+        return -1;
+    }
+
+    static void appendNumber(std::string& out, const float value)
+    {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.6g", (double)value);
+        out += buf;
+    }
+
+    std::string bridgeState()
+    {
+        std::string out = "{\"ok\":true,\"plugin\":\"SandSampler\",\"port\":";
+        appendNumber(out, (float)fBridge.port());
+        out += ",\"sample\":\"";
+        out += sand::bridgeJsonEscape(fSamplePath);
+        out += "\",\"params\":[";
+
+        for (uint32_t i = 0; i < kParamCount; ++i) {
+            if (i > 0)
+                out += ",";
+
+            const ParamInfo& pi = info(i);
+            out += "{\"i\":";
+            appendNumber(out, (float)i);
+            out += ",\"name\":\"";
+            out += bridgeParamName(i);
+            out += "\",\"value\":";
+            appendNumber(out, fValues[i]);
+            out += ",\"min\":";
+            appendNumber(out, pi.min);
+            out += ",\"max\":";
+            appendNumber(out, pi.max);
+            out += ",\"int\":";
+            out += pi.isInt ? "true" : "false";
+            out += "}";
+        }
+
+        out += "]}";
+        return out;
+    }
+
+    std::string bridgeLibrary(const std::string& dir, const int limit)
+    {
+        std::string base = dir;
+
+        if (base.empty() && !fSamplePath.empty()) {
+            std::error_code ec;
+            base = fs::path(fSamplePath).parent_path().string();
+        }
+
+        if (base.empty())
+            base = "D:/pesochnica/ams/samples";
+
+        if (!fs::is_directory(base)) {
+            return std::string("{\"ok\":false,\"error\":\"not a directory\",\"dir\":\"")
+                   + sand::bridgeJsonEscape(base) + "\"}";
+        }
+
+        std::vector<std::string> files;
+        std::error_code ec;
+
+        for (const auto& entry : fs::directory_iterator(base, ec)) {
+            if (!entry.is_regular_file(ec))
+                continue;
+
+            const std::string ext = entry.path().extension().string();
+
+            if (ext != ".wav" && ext != ".WAV" && ext != ".flac" && ext != ".mp3"
+                && ext != ".aiff" && ext != ".ogg") {
+                continue;
+            }
+
+            files.push_back(entry.path().filename().string());
+        }
+
+        std::sort(files.begin(), files.end());
+
+        std::string out = "{\"ok\":true,\"dir\":\"";
+        out += sand::bridgeJsonEscape(base);
+        out += "\",\"count\":";
+
+        const int count = (int)files.size();
+        const int shown = limit > 0 && limit < count ? limit : count;
+        appendNumber(out, (float)shown);
+        out += ",\"files\":[";
+
+        for (int i = 0; i < shown; ++i) {
+            if (i > 0)
+                out += ",";
+
+            out += "\"";
+            out += sand::bridgeJsonEscape(files[(size_t)i]);
+            out += "\"";
+        }
+
+        out += "]}";
+        return out;
+    }
+
+    std::string bridgeExecute(const std::string& path, const sand::BridgeQuery& query)
+    {
+        if (path == "/ping" || path == "/")
+            return bridgeState().substr(0, 0) + "{\"ok\":true,\"plugin\":\"SandSampler\",\"port\":" + std::to_string(fBridge.port()) + "}";
+
+        if (path == "/state")
+            return bridgeState();
+
+        if (path == "/library")
+            return bridgeLibrary(sand::bridgeGet(query, "dir"), std::atoi(sand::bridgeGet(query, "limit", "0").c_str()));
+
+        if (path == "/param") {
+            const std::string key = sand::bridgeGet(query, "name", sand::bridgeGet(query, "i"));
+            const int index = bridgeFindParam(key);
+
+            if (index < 0) {
+                return std::string("{\"ok\":false,\"error\":\"unknown parameter\",\"name\":\"")
+                       + sand::bridgeJsonEscape(key) + "\"}";
+            }
+
+            const std::string raw = sand::bridgeGet(query, "value", sand::bridgeGet(query, "v", ""));
+
+            if (raw.empty())
+                return std::string("{\"ok\":false,\"error\":\"value is required\"}");
+
+            float value = (float)std::atof(raw.c_str());
+            const ParamInfo& pi = info((uint32_t)index);
+
+            if (value < pi.min) value = pi.min;
+            if (value > pi.max) value = pi.max;
+
+            setParam((uint32_t)index, value);
+            repaint();
+
+            std::string out = "{\"ok\":true,\"name\":\"";
+            out += bridgeParamName((uint32_t)index);
+            out += "\",\"value\":";
+            appendNumber(out, value);
+            out += "}";
+            return out;
+        }
+
+        if (path == "/sample") {
+            const std::string file = sand::bridgeGet(query, "path");
+
+            if (file.empty())
+                return std::string("{\"ok\":false,\"error\":\"path is required\"}");
+
+            if (!fs::is_regular_file(file))
+                return std::string("{\"ok\":false,\"error\":\"file not found\",\"path\":\"")
+                       + sand::bridgeJsonEscape(file) + "\"}";
+
+            // Тот же путь, что и у двойного клика в браузере: состояние для
+            // плагина + перерисовка волновой формы в интерфейсе.
+            setState("sample", file.c_str());
+            fSamplePath = file;
+            loadWaveform(fSamplePath);
+            repaint();
+
+            return std::string("{\"ok\":true,\"sample\":\"") + sand::bridgeJsonEscape(fSamplePath) + "\"}";
+        }
+
+        return std::string("{\"ok\":false,\"error\":\"unknown command\",\"path\":\"")
+               + sand::bridgeJsonEscape(path)
+               + "\",\"commands\":[\"/state\",\"/param?name=pitch&value=2\",\"/sample?path=...\",\"/library?dir=...\"]}";
+    }
+
+    sand::Bridge fBridge;
+    std::deque<std::shared_ptr<BridgeJob>> fBridgeJobs;
+    std::mutex fBridgeMutex;
+    std::condition_variable fBridgeCv;
     DISTRHO_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SandSamplerUI)
 };
 
